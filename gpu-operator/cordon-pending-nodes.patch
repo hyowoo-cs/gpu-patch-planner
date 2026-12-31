@@ -1,0 +1,343 @@
+diff --git a/api/upgrade/v1alpha1/upgrade_spec.go b/api/upgrade/v1alpha1/upgrade_spec.go
+index 28ee94d..e940909 100644
+--- a/api/upgrade/v1alpha1/upgrade_spec.go
++++ b/api/upgrade/v1alpha1/upgrade_spec.go
+@@ -46,6 +46,13 @@ type DriverUpgradePolicySpec struct {
+ 	PodDeletion       *PodDeletionSpec       `json:"podDeletion,omitempty"`
+ 	WaitForCompletion *WaitForCompletionSpec `json:"waitForCompletion,omitempty"`
+ 	DrainSpec         *DrainSpec             `json:"drain,omitempty"`
++	// CordonPendingNodes keeps new pods off nodes that still wait for their upgrade, so that an evicted pod is not
++	// scheduled to an outdated node and evicted again. Pending nodes keep running their current pods and do not count
++	// against MaxUnavailable, but they accept no new pods until they are upgraded. If any node fails its upgrade,
++	// the pending nodes are uncordoned. It has no effect in requestor mode.
++	// +optional
++	// +kubebuilder:default:=false
++	CordonPendingNodes bool `json:"cordonPendingNodes,omitempty"`
+ }
+ 
+ // WaitForCompletionSpec describes the configuration for waiting on job completions
+diff --git a/pkg/upgrade/common_manager.go b/pkg/upgrade/common_manager.go
+index cc904a2..7e373f4 100644
+--- a/pkg/upgrade/common_manager.go
++++ b/pkg/upgrade/common_manager.go
+@@ -175,10 +175,12 @@ func (m *CommonUpgradeManagerImpl) IsValidationEnabled() bool {
+ func (m *CommonUpgradeManagerImpl) GetCurrentUnavailableNodes(
+ 	currentState *ClusterUpgradeState) int {
+ 	unavailableNodes := 0
+-	for _, nodeUpgradeStateList := range currentState.NodeStates {
++	for stateName, nodeUpgradeStateList := range currentState.NodeStates {
+ 		for _, nodeUpgradeState := range nodeUpgradeStateList {
+-			// check if the node is cordoned
+-			if m.IsNodeUnschedulable(nodeUpgradeState.Node) {
++			// check if the node is cordoned. A node that the library cordoned while it waits for its upgrade still
++			// runs its pods, so it does not count.
++			waiting := stateName == UpgradeStateUpgradeRequired && isPendingCordon(nodeUpgradeState.Node)
++			if m.IsNodeUnschedulable(nodeUpgradeState.Node) && !waiting {
+ 				m.Log.V(consts.LogLevelDebug).Info("Node is cordoned", "node", nodeUpgradeState.Node.Name)
+ 				unavailableNodes++
+ 				continue
+diff --git a/pkg/upgrade/consts.go b/pkg/upgrade/consts.go
+index 9bab1ba..d6e7139 100644
+--- a/pkg/upgrade/consts.go
++++ b/pkg/upgrade/consts.go
+@@ -33,6 +33,9 @@ const (
+ 	// UpgradeInitialStateAnnotationKeyFmt is the format of the node annotation indicating node was unschedulable at
+ 	// beginning of upgrade process
+ 	UpgradeInitialStateAnnotationKeyFmt = "nvidia.com/%s-driver-upgrade.node-initial-state.unschedulable"
++	// UpgradePendingCordonAnnotationKeyFmt is the format of the node annotation indicating that the upgrade library
++	// cordoned the node while it waits for its upgrade to start
++	UpgradePendingCordonAnnotationKeyFmt = "nvidia.com/%s-driver-upgrade.pending-cordon"
+ 	// UpgradeWaitForPodCompletionStartTimeAnnotationKeyFmt is the format of the node annotation indicating start time
+ 	// for waiting on pod completions
+ 	//nolint: lll
+diff --git a/pkg/upgrade/pending_cordon_test.go b/pkg/upgrade/pending_cordon_test.go
+new file mode 100644
+index 0000000..73e3d15
+--- /dev/null
++++ b/pkg/upgrade/pending_cordon_test.go
+@@ -0,0 +1,163 @@
++/*
++Copyright 2026 NVIDIA CORPORATION & AFFILIATES
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package upgrade_test
++
++import (
++	"fmt"
++
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++	appsv1 "k8s.io/api/apps/v1"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/util/intstr"
++
++	"github.com/NVIDIA/k8s-operator-libs/api/upgrade/v1alpha1"
++	"github.com/NVIDIA/k8s-operator-libs/pkg/upgrade"
++)
++
++// These tests use the real cordon manager and node state provider against the test API server.
++var _ = Describe("CordonPendingNodes", func() {
++	const total = 10
++	var (
++		manager upgrade.ClusterUpgradeStateManager
++		policy  *v1alpha1.DriverUpgradePolicySpec
++		names   []string
++	)
++
++	list := func() []corev1.Node {
++		nodes := []corev1.Node{}
++		for _, name := range names {
++			nodes = append(nodes, *getNode(name))
++		}
++		return nodes
++	}
++	stateOf := func(n *corev1.Node) string { return n.Labels[upgrade.GetUpgradeStateLabelKey()] }
++	setState := func(name, state string) {
++		node := getNode(name)
++		node.Labels[upgrade.GetUpgradeStateLabelKey()] = state
++		Expect(k8sClient.Update(testCtx, node)).To(Succeed())
++	}
++	marked := func(n *corev1.Node) bool {
++		_, ok := n.Annotations[upgrade.GetUpgradePendingCordonAnnotationKey()]
++		return ok
++	}
++	apply := func() {
++		state := upgrade.NewClusterUpgradeState()
++		for _, node := range list() {
++			// Done nodes need a driver pod to be checked again, which these tests do not cover.
++			if s := stateOf(&node); s != upgrade.UpgradeStateDone {
++				state.NodeStates[s] = append(state.NodeStates[s], &upgrade.NodeUpgradeState{
++					Node: node.DeepCopy(), DriverPod: &corev1.Pod{}, DriverDaemonSet: &appsv1.DaemonSet{}})
++			}
++		}
++		Expect(manager.ApplyState(testCtx, &state, policy)).To(Succeed())
++	}
++	count := func(match func(*corev1.Node) bool) int {
++		n := 0
++		for _, node := range list() {
++			if match(&node) {
++				n++
++			}
++		}
++		return n
++	}
++	started := func(n *corev1.Node) bool {
++		return stateOf(n) != upgrade.UpgradeStateUpgradeRequired && stateOf(n) != upgrade.UpgradeStateDone
++	}
++	outdatedAndOpen := func(n *corev1.Node) bool {
++		return stateOf(n) != upgrade.UpgradeStateDone && !n.Spec.Unschedulable
++	}
++
++	BeforeEach(func() {
++		var err error
++		manager, err = upgrade.NewClusterUpgradeStateManager(log, k8sConfig, k8sClient, eventRecorder,
++			upgrade.StateOptions{})
++		Expect(err).NotTo(HaveOccurred())
++		// Keep pods out of these tests.
++		impl, _ := manager.(*upgrade.ClusterUpgradeStateManagerImpl)
++		impl.PodManager, impl.DrainManager = &podManager, &drainManager
++
++		maxUnavailable := intstr.FromString("30%")
++		policy = &v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true, MaxParallelUpgrades: 2,
++			MaxUnavailable: &maxUnavailable, CordonPendingNodes: true}
++		names = nil
++		id := randSeq(5)
++		for i := range total {
++			names = append(names, NewNode(fmt.Sprintf("pending-%s-%d", id, i)).
++				WithUpgradeState(upgrade.UpgradeStateUpgradeRequired).Create().Name)
++		}
++	})
++
++	It("keeps outdated nodes closed and respects the limits for the whole rollout", func() {
++		for pass := 0; count(func(n *corev1.Node) bool { return stateOf(n) == upgrade.UpgradeStateDone }) < total; pass++ {
++			Expect(pass).To(BeNumerically("<", 50), "the rollout did not finish")
++			apply()
++			Expect(count(started)).To(BeNumerically("<=", 2))
++			if pass > 0 {
++				Expect(count(outdatedAndOpen)).To(BeZero())
++			}
++			// Stand in for the pod steps: a node that was cordoned for its upgrade completes it.
++			for _, node := range list() {
++				if stateOf(&node) != upgrade.UpgradeStateCordonRequired && started(&node) {
++					setState(node.Name, upgrade.UpgradeStateUncordonRequired)
++				}
++			}
++		}
++		Expect(count(func(n *corev1.Node) bool { return n.Spec.Unschedulable })).To(BeZero())
++		Expect(count(marked)).To(BeZero())
++	})
++
++	It("leaves pending nodes open by default", func() {
++		policy.CordonPendingNodes = false
++		apply()
++		Expect(count(started)).To(Equal(2))
++		Expect(count(func(n *corev1.Node) bool { return n.Spec.Unschedulable })).To(BeZero())
++	})
++
++	It("opens pending nodes when an upgrade fails", func() {
++		apply()
++		Expect(count(marked)).To(Equal(total - 2))
++		for _, node := range list() {
++			if started(&node) {
++				setState(node.Name, upgrade.UpgradeStateFailed)
++				break
++			}
++		}
++		apply()
++		Expect(count(marked)).To(BeZero())
++		Expect(count(func(n *corev1.Node) bool {
++			return stateOf(n) == upgrade.UpgradeStateUpgradeRequired && n.Spec.Unschedulable
++		})).To(BeZero())
++	})
++
++	It("opens pending nodes when the option is turned off", func() {
++		apply()
++		Expect(count(marked)).To(Equal(total - 2))
++		policy.CordonPendingNodes = false
++		apply()
++		Expect(count(marked)).To(BeZero())
++	})
++
++	It("does not mark a node that an administrator cordoned", func() {
++		node := getNode(names[total-1])
++		node.Spec.Unschedulable = true
++		Expect(k8sClient.Update(testCtx, node)).To(Succeed())
++		apply()
++		Expect(marked(getNode(names[total-1]))).To(BeFalse())
++		Expect(getNode(names[total-1]).Spec.Unschedulable).To(BeTrue())
++	})
++})
+diff --git a/pkg/upgrade/upgrade_inplace.go b/pkg/upgrade/upgrade_inplace.go
+index abb26ac..78a673f 100644
+--- a/pkg/upgrade/upgrade_inplace.go
++++ b/pkg/upgrade/upgrade_inplace.go
+@@ -71,6 +71,9 @@ func (m *InplaceNodeStateManagerImpl) ProcessUpgradeRequiredNodes(
+ 		"total number of nodes", totalNodes,
+ 		"maximum nodes that can be unavailable", maxUnavailable)
+ 
++	// A failed upgrade can stop the rollout, so do not keep the remaining nodes closed to new pods.
++	cordonPending := upgradePolicy.CordonPendingNodes && m.GetUpgradesFailed(currentClusterState) == 0
++
+ 	for _, nodeState := range currentClusterState.NodeStates[UpgradeStateUpgradeRequired] {
+ 		upgradeRequested := m.IsUpgradeRequested(nodeState.Node)
+ 		if upgradeRequested {
+@@ -85,17 +88,23 @@ func (m *InplaceNodeStateManagerImpl) ProcessUpgradeRequiredNodes(
+ 		}
+ 		if m.SkipNodeUpgrade(nodeState.Node) {
+ 			m.Log.V(consts.LogLevelDebug).Info("Node is marked for skipping upgrades", "node", nodeState.Node.Name)
++			if err := m.setPendingCordon(ctx, nodeState.Node, false); err != nil {
++				return err
++			}
+ 			continue
+ 		}
+ 
+ 		if upgradesAvailable <= 0 {
+ 			// when no new node upgrades are available, progess with manually cordoned nodes
+-			if m.IsNodeUnschedulable(nodeState.Node) {
++			if m.IsNodeUnschedulable(nodeState.Node) && !isPendingCordon(nodeState.Node) {
+ 				m.Log.V(consts.LogLevelDebug).Info("Node is already cordoned, progressing for driver upgrade",
+ 					"node", nodeState.Node.Name)
+ 			} else {
+ 				m.Log.V(consts.LogLevelDebug).Info("Node upgrade limit reached, pausing further upgrades",
+ 					"node", nodeState.Node.Name)
++				if err := m.setPendingCordon(ctx, nodeState.Node, cordonPending); err != nil {
++					return err
++				}
+ 				continue
+ 			}
+ 		}
+@@ -122,11 +131,50 @@ func (m *InplaceNodeStateManagerImpl) ProcessUpgradeRequiredNodes(
+ 				err, "Failed to change node upgrade state", "state", targetState)
+ 			return err
+ 		}
++		// The node stays cordoned, but it is now part of the running upgrade. Clear the mark only after the state
++		// change, so that a failure in between does not make the node look manually cordoned.
++		if err := m.clearPendingCordonMark(ctx, nodeState.Node); err != nil {
++			return err
++		}
+ 	}
+ 
+ 	return nil
+ }
+ 
++// setPendingCordon cordons a node that waits for its upgrade, or uncordons it if the library cordoned it before and
++// pending nodes should be open again. It never changes a node that someone else cordoned.
++func (m *InplaceNodeStateManagerImpl) setPendingCordon(ctx context.Context, node *corev1.Node, cordon bool) error {
++	key := GetUpgradePendingCordonAnnotationKey()
++	switch {
++	case cordon && !m.IsNodeUnschedulable(node):
++		// Set the mark first, so that the node never looks manually cordoned.
++		if err := m.NodeUpgradeStateProvider.ChangeNodeUpgradeAnnotation(ctx, node, key, trueString); err != nil {
++			return fmt.Errorf("failed to mark pending node %s: %w", node.Name, err)
++		}
++		if err := m.CordonManager.Cordon(ctx, node); err != nil {
++			return fmt.Errorf("failed to cordon pending node %s: %w", node.Name, err)
++		}
++	case !cordon && isPendingCordon(node):
++		if err := m.CordonManager.Uncordon(ctx, node); err != nil {
++			return fmt.Errorf("failed to uncordon pending node %s: %w", node.Name, err)
++		}
++		return m.clearPendingCordonMark(ctx, node)
++	}
++	return nil
++}
++
++// clearPendingCordonMark removes the pending cordon annotation if the node has it
++func (m *InplaceNodeStateManagerImpl) clearPendingCordonMark(ctx context.Context, node *corev1.Node) error {
++	key := GetUpgradePendingCordonAnnotationKey()
++	if _, ok := node.Annotations[key]; !ok {
++		return nil
++	}
++	if err := m.NodeUpgradeStateProvider.ChangeNodeUpgradeAnnotation(ctx, node, key, "null"); err != nil {
++		return fmt.Errorf("failed to clear pending cordon mark on node %s: %w", node.Name, err)
++	}
++	return nil
++}
++
+ // nextStateForUpgradeRequiredNode determines the state a node in upgrade-required moves to.
+ // It returns UpgradeStatePodRestartRequired when a registered restart-only predicate matches
+ // (after cordoning the node), and UpgradeStateCordonRequired for the full upgrade flow otherwise.
+@@ -202,6 +250,9 @@ func (m *InplaceNodeStateManagerImpl) ProcessUncordonRequiredNodes(
+ 		if IsNodeInRequestorMode(nodeState.Node) {
+ 			continue
+ 		}
++		if err := m.clearPendingCordonMark(ctx, nodeState.Node); err != nil {
++			return err
++		}
+ 		err := m.CordonManager.Uncordon(ctx, nodeState.Node)
+ 		if err != nil {
+ 			m.Log.V(consts.LogLevelWarning).Error(
+diff --git a/pkg/upgrade/util.go b/pkg/upgrade/util.go
+index 6659535..06fef03 100644
+--- a/pkg/upgrade/util.go
++++ b/pkg/upgrade/util.go
+@@ -142,6 +142,17 @@ func GetUpgradeInitialStateAnnotationKey() string {
+ 	return fmt.Sprintf(UpgradeInitialStateAnnotationKeyFmt, DriverName)
+ }
+ 
++// GetUpgradePendingCordonAnnotationKey returns the key for annotation used to mark a node that the upgrade library
++// cordoned while the node waits for its upgrade to start
++func GetUpgradePendingCordonAnnotationKey() string {
++	return fmt.Sprintf(UpgradePendingCordonAnnotationKeyFmt, DriverName)
++}
++
++// isPendingCordon returns true if the upgrade library cordoned the node while it waits for its upgrade to start
++func isPendingCordon(node *corev1.Node) bool {
++	return node.Spec.Unschedulable && node.Annotations[GetUpgradePendingCordonAnnotationKey()] == trueString
++}
++
+ // GetWaitForPodCompletionStartTimeAnnotationKey returns the key for annotation used to track start time for waiting on
+ // pod/job completions
+ func GetWaitForPodCompletionStartTimeAnnotationKey() string {
